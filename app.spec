@@ -16,7 +16,14 @@ hiddenimports = []
 
 # ultralytics imports its model/tracker yaml at runtime and resolves backends
 # dynamically, so its whole tree has to come along.
-for package in ("ultralytics", "tensorrt", "onnxruntime"):
+#
+# dxcam/comtypes are here for a different reason: dxcam is imported lazily
+# inside dfa.capture and drives DXGI through comtypes, which generates its COM
+# bindings at runtime. Without them bundled, the frozen app silently falls back
+# to the mss capture path and loses the ~14 ms/frame that made the loop slow in
+# the first place. Verify with the Capture chip after building: it must read
+# "dxcam", not "mss".
+for package in ("ultralytics", "tensorrt", "onnxruntime", "dxcam", "comtypes"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
         datas += pkg_datas
@@ -25,7 +32,7 @@ for package in ("ultralytics", "tensorrt", "onnxruntime"):
     except Exception as exc:  # pragma: no cover - optional dependency
         print(f"collect_all({package}) skipped: {exc}")
 
-for package in ("ultralytics", "torch", "torchvision", "onnxruntime", "mss", "cv2"):
+for package in ("ultralytics", "torch", "torchvision", "onnxruntime", "mss", "cv2", "dxcam", "comtypes"):
     try:
         datas += copy_metadata(package)
     except Exception as exc:  # pragma: no cover
