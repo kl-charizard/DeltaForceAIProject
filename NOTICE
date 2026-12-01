@@ -1,0 +1,62 @@
+Delta Force AI
+Copyright (C) 2026 kl-charizard
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. See LICENSE for the full text.
+
+    This program is distributed in the hope that it will be useful, but WITHOUT
+    ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+    FITNESS FOR A PARTICULAR PURPOSE.
+
+Because this program is distributed as a packaged Windows application, users
+are entitled to the corresponding source code. It is available at:
+
+    https://github.com/kl-charizard/DeltaForceAIProject
+
+--------------------------------------------------------------------------------
+Upstream
+--------------------------------------------------------------------------------
+
+This project is a derivative work of YOLO_DeltaForce ("Delta Force AI /
+AimMaster") by advent259141:
+
+    https://github.com/advent259141/YOLO_DeltaForce
+
+The upstream repository ships without a license file, so it is used here under
+the default all-rights-reserved terms and is credited as the origin of the
+original detection, capture and PID aim-assist approach. The upstream README
+asks that the project be used for educational and research purposes only and
+not for commercial use.
+
+--------------------------------------------------------------------------------
+Third-party components
+--------------------------------------------------------------------------------
+
+Ultralytics YOLOv8          AGPL-3.0   https://github.com/ultralytics/ultralytics
+  Invoked as a library and shipped inside the packaged build. Its AGPL-3.0
+  terms are the reason this project is licensed under AGPL-3.0.
+
+PyTorch / torchvision       BSD-3-Clause   https://github.com/pytorch/pytorch
+OpenCV                      Apache-2.0     https://github.com/opencv/opencv
+NumPy                       BSD-3-Clause   https://github.com/numpy/numpy
+mss                         MIT            https://github.com/BoboTiG/python-mss
+pywin32                     PSF-2.0        https://github.com/mhammond/pywin32
+PySide6 (Qt for Python)     LGPL-3.0       https://github.com/qtproject/pyside-pyside-setup
+PyYAML                      MIT            https://github.com/yaml/pyyaml
+ONNX / ONNX Runtime         Apache-2.0 / MIT
+TensorRT                    NVIDIA proprietary, redistributable under the
+                            NVIDIA Software License Agreement
+
+The YOLOv8n checkpoint (yolov8n.pt) is an Ultralytics pretrained weight file and
+carries the same AGPL-3.0 terms.
+
+--------------------------------------------------------------------------------
+Disclaimer
+--------------------------------------------------------------------------------
+
+Educational and research use only. This project reads the screen and moves the
+mouse cursor, which may violate the terms of service of the game it is pointed
+at. No warranty of any kind; the authors accept no liability for account bans,
+losses, or any other consequence of use.

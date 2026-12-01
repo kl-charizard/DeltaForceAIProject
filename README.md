@@ -1,0 +1,206 @@
+# Delta Force AI — YOLO detection, labelling, training & aim assist
+
+A complete toolkit around a YOLOv8 detector for *Delta Force* gameplay: extract frames from
+recordings, label them in-app, build a dataset, train, export to TensorRT/ONNX, and run a
+PID-driven aim assist with a live preview. Ships as a GUI app and as a one-folder Windows `.exe`.
+
+> Educational / research use. Use at your own risk; the original author accepts no liability for
+> account bans. Respect the game's terms of service.
+
+Built on [advent259141/YOLO_DeltaForce](https://github.com/advent259141/YOLO_DeltaForce), which
+provided the original detection, capture and PID aim-assist approach. Licensed under
+[AGPL-3.0](LICENSE) — see [License](#license) for why, and [NOTICE](NOTICE) for third-party terms.
+
+---
+
+## What was broken (and is now fixed)
+
+Every item below was reproduced on the machine this was built on (RTX 5060 Ti, 1920×1080,
+Python 3.11, ultralytics 8.4.224).
+
+| # | Problem | Cause | Fix |
+|---|---------|-------|-----|
+| 1 | Capture box sat off-centre | `SCREEN_WIDTH/HEIGHT` hardcoded to 2560×1440 on a 1920×1080 desktop, so the grab region started at (960, 400) instead of (640, 220) | Region is computed from the live monitor every start; per-monitor DPI awareness |
+| 2 | Startup crash `ModuleNotFoundError: No module named 'tensorrt'` | `MODEL_PATH` pointed at a `.engine` file | Backend auto-negotiation: engine → onnx → pt, with graceful fallback |
+| 3 | Shipped `.engine` files unusable | TensorRT engines are locked to the TRT version **and** GPU that built them (`AttributeError: 'NoneType' object has no attribute 'create_execution_context'`) | Detector detects this and falls back; Export tab rebuilds engines locally |
+| 4 | Crosshair stalled short of the target | `move_mouse(int(x), int(y))` truncated every sub-pixel correction — with Kp=0.6 a 1 px error became 0 | `ResidualMouse` carries the fractional remainder into the next frame |
+| 5 | Mouse yanked across the screen on first lock | Derivative term computed `(error - 0) / dt` on the first frame, producing a spike clamped to max step | First frame after reset starts with a zero derivative |
+| 6 | `PID_KI` did nothing | Integral term was never applied in the output | Full PID with anti-windup and output clamping |
+| 7 | Inconsistent aim between sessions | Windows "Enhance pointer precision" curve was ignored (it is **on** on this machine: thresholds 6/10, speed 10/20) | `PointerAcceleration` reads `SPI_GETMOUSE`/`SPI_GETMOUSESPEED` and inverts the curve |
+| 8 | Possible stale/undefined `cy` | `cy` was only assigned for `cls` 0/1; any other class reused the previous box's value | Aim point computed per detection, class-agnostic |
+| 9 | Chinese video filenames silently broke training | `cv2.VideoCapture` cannot open non-ASCII paths on Windows; ultralytics reads images with `cv2.imread`, so non-ASCII **frame** names are skipped too | ASCII temp copy for videos; ASCII-only frame stems |
+| 10 | Stale images kept training after re-split | `split_data.py` copied into existing folders and never cleaned them | `train/` and `val/` are rebuilt from scratch |
+| 11 | Runs were not comparable | `random.shuffle` without a seed | Seeded split, recorded in the log |
+| 12 | Model never saw a negative example | Empty label files were always dropped | Backgrounds are optional and included by default |
+| 13 | Aim loop could not be stopped | Only `VK_END`, and only when the window had focus | Configurable global panic key checked inside the loop |
+| 14 | `mss.mss()` / `half=` deprecation noise | mss 10 renamed the class; ultralytics 8.4 replaced `half` with `quantize` | Uses `mss.MSS()`; picks `quantize` or `half` per installed version |
+| 15 | Every tweak meant editing source | All config was module-level constants | `config.json` + GUI, with CLI overrides |
+| 16 | Training crashed inside the packaged exe | A `console=False` build has `sys.stdout is None`; ultralytics' tqdm calls `self.file.write` and raised `AttributeError: 'NoneType' object has no attribute 'write'` | `ensure_std_streams()` redirects stdout/stderr to `logs/runtime.log` when there is no console |
+| 17 | Worker results could be lost in a windowed child | The parent only read the result from stdout | The worker also mirrors it to a result file, and the runner falls back to that file |
+
+---
+
+## Install
+
+```powershell
+pip install -r requirements.txt
+```
+
+Trained weights are **not** in this repository (they are ~150 MB and an `.engine` only works on
+the GPU that built it). Train your own with the **Train** tab, or drop a `.pt` into
+`runs/detect/<run>/weights/`. `yolov8n.pt` — the pretrained COCO starting point — is included.
+
+TensorRT is optional but recommended. Pick the wheel that matches your driver:
+
+```powershell
+pip install tensorrt==10.16.1.11
+```
+
+## Run the GUI
+
+```powershell
+python run_gui.py
+```
+
+Six tabs:
+
+- **Run** — live aim assist. Model/backend picker, trigger key + mode, panic key, PID and FOV
+  tuning, dry-run toggle, and a preview showing exactly what the model sees (boxes, FOV ring,
+  crosshair, lock line). Start with *Dry run* checked to verify detection without moving the mouse.
+- **Label** — built-in box editor. Drag to draw, right-click to delete, `1`–`9` pick a class,
+  `A`/`D` or arrows move between frames, `Ctrl+S` saves. *Auto-label* pre-fills boxes from the
+  current model so you only correct mistakes.
+- **Dataset** — extract frames from videos (interval, full frame or centre-square crop, per-video
+  cap), then build a seeded train/val split and `data.yaml`.
+- **Train** — epochs, batch, image size, device, augmentation, AMP. Live progress from
+  `results.csv` and a streaming log. Runs in a child process so the UI never freezes.
+- **Export** — `.pt` → TensorRT engine or ONNX, with a benchmark button (median ms / FPS).
+- **Settings** — monitor selection, capture size and offset, class names, environment report.
+
+| Run | Label |
+|-----|-------|
+| ![Run tab](docs/screenshots/run.png) | ![Label tab](docs/screenshots/label.png) |
+
+| Dataset | Train |
+|---------|-------|
+| ![Dataset tab](docs/screenshots/dataset.png) | ![Train tab](docs/screenshots/train.png) |
+
+| Export | Settings |
+|--------|----------|
+| ![Export tab](docs/screenshots/export.png) | ![Settings tab](docs/screenshots/settings.png) |
+
+Regenerate with `python tools/make_screenshots.py` after rendering the tabs via
+`python tools/render_tabs.py`.
+
+## Command line
+
+```powershell
+python main.py --dry-run --preview          # aim assist, no mouse movement
+python main.py --key shift --fov 240        # override settings for one run
+python video.py --interval 0.5              # video -> frames
+python split_data.py --ratio 0.85           # frames -> dataset
+python train.py --epochs 150 --batch 24     # train
+python export.py                            # .pt -> .onnx
+python convert_trt.py --benchmark           # .pt -> .engine, then benchmark
+```
+
+All CLI tools read and honour `config.json`, so GUI and CLI stay in sync.
+
+## Build the .exe
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build_exe.ps1
+```
+
+Produces `dist/DeltaForceAI/DeltaForceAI.exe` (one-folder build). Copy the whole folder — the
+exe alone will not run. `config.json`, `runs/`, `video/`, `battle_images/` and `my_yolo_dataset/`
+are created next to the exe on first launch, so the folder is portable.
+
+Expect roughly **7.4 GB**, almost all of it unavoidable: `torch` ships ~4.1 GB of CUDA 12.8
+libraries (`torch_cuda.dll`, cuBLAS, cuDNN, cuSPARSE…) and `tensorrt` adds ~2.2 GB. Dropping
+TensorRT from `app.spec` takes it to about 5.2 GB, at the cost of the fastest backend. The first
+launch takes 5–8 s while torch warms up.
+
+### Verify a build
+
+```powershell
+dist\DeltaForceAI\DeltaForceAI.exe --selftest frozen_test --train
+python tools\verify_frozen_worker.py
+```
+
+The first renders every tab to PNG, loads the model, benchmarks it, and (with `--train`) runs one
+epoch through the child-process path; results land in `frozen_test\selftest.json`. The second runs
+a training job through the exe exactly like the Train tab does. Both must report `ok: true` /
+`PASS`.
+
+---
+
+## Suggested workflow
+
+1. Record gameplay → drop `.mp4`/`.mkv` into `video/`.
+2. **Dataset** tab → *Extract frames* (1 frame/s is a good start; use centre-square crop so
+   training frames match the 640×640 capture window).
+3. **Label** tab → open `battle_images/`, auto-label, then fix boxes by hand.
+4. **Dataset** tab → *Build dataset* (90/10 split, backgrounds on).
+5. **Train** tab → start from `yolov8n.pt`, batch 16–24 at 640 on 16 GB, 100+ epochs.
+6. **Export** tab → export the best weights to TensorRT, benchmark it.
+7. **Run** tab → select the exported model, dry-run once, then go live.
+
+## Tuning the aim
+
+- `Kp` (0.4–0.8) is how hard it pulls. Too high and it overshoots and oscillates.
+- `Kd` (0.002–0.01) damps the pull. Too high and it feels sticky/jittery.
+- `Ki` is usually best left at 0; it only helps with a persistent steady-state offset.
+- `Max step` caps pixels per frame — lower it for a more human-looking glide.
+- `Deadzone` stops micro-corrections once you are on target.
+- `Mouse scale` is your DPI/sensitivity match. Tune it before anything else.
+- Leave *Compensate pointer acceleration* on unless you have turned Windows pointer precision off.
+
+## Layout
+
+```
+dfa/            core library
+  capture.py    monitor-aware screen grab
+  detector.py   backend negotiation + inference
+  aim.py        PID, residual mouse, target selection
+  input.py      SendInput, pointer-accel inversion, keys
+  loop.py       threaded aim loop
+  dataset.py    video extraction + split
+  labels.py     YOLO label IO, auto-label
+  trainer.py    training orchestration
+  runner.py     subprocess job runner
+  exporter.py   ONNX / TensorRT export
+gui/            PySide6 interface
+tools/          icon generation, tab screenshots, live test
+```
+
+## Notes and limits
+
+- An `.engine` file is only valid on the GPU + TensorRT version that produced it. Rebuild it on
+  each machine — the app does this automatically when the engine fails to load.
+- Training and the aim loop both want the GPU. Stop the aim loop before training.
+- The detector is only as good as the labels. Small, consistent boxes on heads and bodies matter
+  more than epochs.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE) — Copyright (C) 2026 kl-charizard.
+
+AGPL-3.0 is not an arbitrary pick here. This project calls [Ultralytics
+YOLOv8](https://github.com/ultralytics/ultralytics), which is itself AGPL-3.0, and ships it inside
+the packaged `.exe`. Distributing that build means distributing Ultralytics code, so the whole
+combined work has to carry the same license and the same source-availability obligation. Since
+AGPL is copyleft, section 13 also entitles anyone interacting with the app over a network to its
+source.
+
+The packaged build is covered: the source is this repository, and the [NOTICE](NOTICE) file is
+included with it.
+
+**A note on the upstream project.** [YOLO_DeltaForce](https://github.com/advent259141/YOLO_DeltaForce)
+has no license file, which by default means all rights reserved, and its README asks for
+educational, non-commercial use. It is credited as the origin of the approach rather than
+relicensed here — if you intend to build on the upstream code itself rather than on this project,
+ask its author for terms first.
+
+If you need a permissive license, the blocker is Ultralytics, not this project: Ultralytics sells a
+commercial license that would let you relicense the combination.

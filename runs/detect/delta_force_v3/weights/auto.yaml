@@ -1,0 +1,9 @@
+type: yolov8
+name: delta_force_custom
+display_name: DeltaForce-V3
+# 这里填写你的 onnx 文件名，确保它和 yaml 在同一个文件夹里
+model_path: best.onnx
+# 这里必须和你的训练类别完全一致
+classes:
+  - body
+  - head
