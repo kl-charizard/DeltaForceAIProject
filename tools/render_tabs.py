@@ -21,6 +21,11 @@ def main() -> int:
 
     app = QApplication(sys.argv[:1])
     settings = AppSettings.load()
+    # These renders end up in the README, so show a repo-relative model path
+    # instead of whatever absolute path this machine's config.json holds, and
+    # show the latch mode rather than a stale value from an older config.
+    settings.model.model_path = "runs/detect/delta_force_v6/weights/best.engine"
+    settings.aim.trigger_mode = "latch"
     window = MainWindow(settings)
     window.resize(1360, 900)
     window.show()

@@ -57,7 +57,11 @@ class RunTab(QWidget):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        header = row(title("Aim assist"), hint("Hold the trigger key. Press the panic key to stop from anywhere."), stretch_last=True)
+        header = row(
+            title("Aim assist"),
+            hint("Press the panic key to stop from anywhere. Latch mode needs one click to engage."),
+            stretch_last=True,
+        )
         layout.addWidget(header)
 
         body = QHBoxLayout()
@@ -75,9 +79,10 @@ class RunTab(QWidget):
         chips = QHBoxLayout()
         self.fps_chip = StatChip("FPS")
         self.infer_chip = StatChip("Infer")
+        self.capture_chip = StatChip("Capture")
         self.lock_chip = StatChip("Lock")
         self.det_chip = StatChip("Targets")
-        for chip in (self.fps_chip, self.infer_chip, self.lock_chip, self.det_chip):
+        for chip in (self.fps_chip, self.infer_chip, self.capture_chip, self.lock_chip, self.det_chip):
             chips.addWidget(chip)
         left.addLayout(chips)
 
@@ -183,9 +188,23 @@ class RunTab(QWidget):
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Hold", "hold")
         self.mode_combo.addItem("Toggle", "toggle")
-        self.mode_combo.currentIndexChanged.connect(
-            lambda: setattr(self.settings.aim, "trigger_mode", self.mode_combo.currentData())
+        self.mode_combo.addItem("Latch (one click)", "latch")
+        self.mode_combo.setItemData(
+            0, "Aim only while the key is held.", Qt.ItemDataRole.ToolTipRole
         )
+        self.mode_combo.setItemData(
+            1, "One press latches the assist on, the next press releases it.", Qt.ItemDataRole.ToolTipRole
+        )
+        self.mode_combo.setItemData(
+            2,
+            "One press latches the assist on and pins the lock to the body it acquired, "
+            "riding that enemy's head every frame until you press again.",
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        mode_index = self.mode_combo.findData(self.settings.aim.trigger_mode)
+        if mode_index >= 0:
+            self.mode_combo.setCurrentIndex(mode_index)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         form.addRow("Mode", self.mode_combo)
 
         self.panic_combo = QComboBox()
@@ -204,7 +223,23 @@ class RunTab(QWidget):
         self.head_check.setChecked(self.settings.aim.aim_head)
         self.head_check.toggled.connect(lambda v: setattr(self.settings.aim, "aim_head", bool(v)))
         layout.addWidget(self.head_check)
+
+        self.keep_check = QCheckBox("Keep lock on the acquired body")
+        self.keep_check.setChecked(self.settings.aim.keep_lock)
+        self.keep_check.setToolTip(
+            "Stay on the enemy already locked instead of re-picking the nearest box each frame. "
+            "Stops the crosshair flicking between two enemies that overlap."
+        )
+        self.keep_check.toggled.connect(lambda v: setattr(self.settings.aim, "keep_lock", bool(v)))
+        layout.addWidget(self.keep_check)
         return group
+
+    def _on_mode_changed(self) -> None:
+        self.settings.aim.trigger_mode = self.mode_combo.currentData()
+        # Latch always holds its target; show the toggle as ticked so the two
+        # controls never disagree about what is happening.
+        if self.settings.aim.trigger_mode == "latch":
+            self.keep_check.setChecked(True)
 
     def _build_tuning_group(self) -> QWidget:
         group = QGroupBox("Tuning")
@@ -289,6 +324,7 @@ class RunTab(QWidget):
         self.conf_spin.setValue(self.settings.aim.conf_threshold)
         self.head_check.setChecked(self.settings.aim.aim_head)
         self.accel_check.setChecked(self.settings.aim.invert_pointer_accel)
+        self.keep_check.setChecked(self.settings.aim.keep_lock)
         mode_index = self.mode_combo.findData(self.settings.aim.trigger_mode)
         if mode_index >= 0:
             self.mode_combo.setCurrentIndex(mode_index)
@@ -325,6 +361,8 @@ class RunTab(QWidget):
 
         self.log.append(f"Starting with {model_path} ({self.backend_combo.currentData()})")
         self.log.append(f"Capture region: {region}")
+        if self.settings.aim.trigger_mode == "latch":
+            self.log.append("Latch mode: one press engages, the next press releases.")
         self.region_label.setText(f"capture region: {region}")
 
         self._engine = AimEngine(
@@ -369,6 +407,7 @@ class RunTab(QWidget):
         stats = self._last_stats
         self.fps_chip.set_value(f"{stats.fps:.0f}")
         self.infer_chip.set_value(f"{stats.infer_ms:.1f} ms")
+        self.capture_chip.set_value(f"{stats.capture_ms:.1f} ms {stats.backend}".strip())
         self.lock_chip.set_value(stats.lock)
         self.det_chip.set_value(str(stats.detections))
 
@@ -420,7 +459,8 @@ class RunTab(QWidget):
 
         cv2.putText(
             image,
-            f"{frame.stats.lock}  {frame.stats.fps:.0f} FPS  {frame.stats.infer_ms:.1f} ms",
+            f"{frame.stats.lock}  {frame.stats.fps:.0f} FPS  infer {frame.stats.infer_ms:.1f} ms"
+            f"  grab {frame.stats.capture_ms:.1f} ms",
             (8, 18),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.45,

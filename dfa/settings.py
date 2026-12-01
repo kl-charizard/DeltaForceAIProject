@@ -22,13 +22,31 @@ class CaptureSettings:
     # never leaves the capture box off-centre again.
     offset_x: int | None = None
     offset_y: int | None = None
+    # auto | dxcam | mss. DXGI duplication is ~18x faster than GDI here, and
+    # capture - not inference - is what limits the loop, so auto prefers it.
+    backend: str = "auto"
+    # continuous=True keeps duplication on dxcam's own thread and lets grab()
+    # read the newest frame (~0.8 ms). False duplicates on demand in the caller
+    # (~1.3 ms) and returns the previous frame when nothing changed, which
+    # avoids a background thread competing with inference for CPU.
+    continuous: bool = True
+    # Cap for continuous mode. 0 = as fast as possible, which measurably starves
+    # the inference thread on this machine; ~2x the display rate is a good cap.
+    target_fps: int = 240
 
 
 @dataclass
 class AimSettings:
     enabled: bool = True
     trigger_key: str = "right_mouse"
-    trigger_mode: str = "hold"  # hold | toggle
+    # hold   - aim only while the key is down
+    # toggle - one press latches the assist on, next press releases it
+    # latch  - one press latches it on and keeps the lock on the acquired body
+    #          (head preferred) every frame until pressed again
+    trigger_mode: str = "hold"
+    # Track the body that was acquired instead of re-picking the nearest one
+    # every frame. Implied by the latch mode.
+    keep_lock: bool = True
     # Global panic key: works even when the game window has focus, so the loop
     # can always be stopped without alt-tabbing.
     panic_key: str = "end"

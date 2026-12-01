@@ -17,8 +17,8 @@ import argparse
 import sys
 import time
 
-from dfa.capture import enable_dpi_awareness
-from dfa.input import PANIC_CHOICES, TRIGGER_CHOICES
+from dfa.capture import CAPTURE_BACKENDS, enable_dpi_awareness
+from dfa.input import PANIC_CHOICES, TRIGGER_CHOICES, TRIGGER_MODES
 from dfa.loop import AimEngine, LoopStats, PreviewFrame
 from dfa.settings import AppSettings
 
@@ -28,7 +28,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--model", help="path to .pt/.onnx/.engine")
     parser.add_argument("--backend", choices=["auto", "engine", "onnx", "pt"], default=None)
     parser.add_argument("--key", choices=TRIGGER_CHOICES, default=None, help="aim trigger key")
-    parser.add_argument("--mode", choices=["hold", "toggle"], default=None)
+    parser.add_argument(
+        "--mode",
+        choices=list(TRIGGER_MODES),
+        default=None,
+        help="hold | toggle | latch (latch = one press engages and holds the body)",
+    )
+    parser.add_argument("--capture", choices=list(CAPTURE_BACKENDS), default=None, help="capture backend")
     parser.add_argument("--panic", choices=PANIC_CHOICES, default=None, help="stop key")
     parser.add_argument("--fov", type=int, default=None, help="aim field of view radius in px")
     parser.add_argument("--conf", type=float, default=None)
@@ -72,6 +78,8 @@ def apply_overrides(settings: AppSettings, args: argparse.Namespace) -> None:
         settings.capture.monitor_index = args.monitor
     if args.size:
         settings.capture.grab_size = args.size
+    if args.capture:
+        settings.capture.backend = args.capture
     if args.no_head:
         settings.aim.aim_head = False
 
@@ -139,6 +147,7 @@ def main(argv: list[str]) -> int:
                 break
             print(
                 f"\rfps {last.fps:5.1f} | infer {last.infer_ms:5.1f} ms | "
+                f"grab {last.capture_ms:4.1f} ms ({last.backend}) | "
                 f"targets {last.detections:2d} | lock {last.lock:<8}",
                 end="",
                 flush=True,

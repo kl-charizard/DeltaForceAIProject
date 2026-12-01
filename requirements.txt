@@ -4,9 +4,14 @@ torch>=2.4
 torchvision>=0.19
 opencv-python>=4.9
 numpy>=1.26
-mss>=9.0
 pywin32>=306
 PyYAML>=6.0
+
+# Screen capture. dxcam is the fast path (DXGI duplication, ~0.8 ms for a
+# 640x640 grab); mss is the fallback for exclusive fullscreen and remote
+# sessions. Both are installed so the app can negotiate at runtime.
+dxcam>=0.3.0
+mss>=9.0
 
 # GUI
 PySide6>=6.6

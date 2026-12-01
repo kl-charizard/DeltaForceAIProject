@@ -82,6 +82,23 @@ class SettingsTab(QWidget):
         holder.setLayout(offsets)
         form.addRow("Offset from centre", holder)
         form.addRow("", hint("Offsets are only applied when the capture box should sit off-centre."))
+
+        self.backend_combo = QComboBox()
+        for label, value in (
+            ("Auto (DXGI, falls back to GDI)", "auto"),
+            ("DXGI duplication (fast)", "dxcam"),
+            ("GDI / mss (compatible)", "mss"),
+        ):
+            self.backend_combo.addItem(label, value)
+        form.addRow("Capture backend", self.backend_combo)
+        form.addRow(
+            "",
+            hint(
+                "DXGI duplication is roughly 18x faster than GDI here, and capture - not the "
+                "model - is usually what caps the frame rate. Switch to GDI if the game runs "
+                "exclusive fullscreen or the grab comes back black."
+            ),
+        )
         return group
 
     def _build_general_group(self) -> QWidget:
@@ -117,6 +134,9 @@ class SettingsTab(QWidget):
         self.offset_x.setValue(self.settings.capture.offset_x or 0)
         self.offset_y.setValue(self.settings.capture.offset_y or 0)
         self.preview_fps.setValue(self.settings.ui.preview_fps)
+        backend_index = self.backend_combo.findData(self.settings.capture.backend)
+        if backend_index >= 0:
+            self.backend_combo.setCurrentIndex(backend_index)
         self.refresh_env()
 
     def rescan(self) -> None:
@@ -151,6 +171,7 @@ class SettingsTab(QWidget):
         self.settings.capture.offset_x = None if (x == 0 and y == 0) else x
         self.settings.capture.offset_y = None if (x == 0 and y == 0) else y
         self.settings.ui.preview_fps = int(self.preview_fps.value())
+        self.settings.capture.backend = self.backend_combo.currentData() or "auto"
 
         classes = [part.strip() for part in self.classes_edit.text().split(",") if part.strip()]
         if classes:

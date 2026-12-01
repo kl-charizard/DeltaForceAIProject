@@ -20,10 +20,12 @@ from .settings import AppSettings
 class LoopStats:
     fps: float = 0.0
     infer_ms: float = 0.0
+    capture_ms: float = 0.0
     frames: int = 0
     detections: int = 0
     lock: str = "NONE"
     trigger: bool = False
+    backend: str = ""
     error: str = ""
 
 
@@ -134,6 +136,7 @@ class AimEngine:
         try:
             self._capture = ScreenCapture(cfg.capture)
             center = self._capture.center
+            stats.backend = self._capture.backend
             self._detector = Detector(
                 model_path=cfg.model.model_path or None,
                 backend=cfg.model.backend,
@@ -174,7 +177,9 @@ class AimEngine:
                     time.sleep(0.05)
                     continue
 
+                capture_start = time.perf_counter()
                 frame = self._capture.grab()
+                capture_ms = (time.perf_counter() - capture_start) * 1000.0
 
                 infer_start = time.perf_counter()
                 detections = self._detector.detect(frame)
@@ -186,6 +191,9 @@ class AimEngine:
                     center_y=center,
                     head_names=head_names,
                     head_index=head_index,
+                    # The latch mode exists to hold one body: never let it
+                    # re-pick the nearest target mid-engagement.
+                    keep_lock=True if trigger.mode == "latch" else None,
                 )
 
                 trigger_active = trigger.active() and cfg.aim.enabled
@@ -217,6 +225,7 @@ class AimEngine:
                     last_fps_time = now
 
                 stats.infer_ms = infer_ms
+                stats.capture_ms = capture_ms
                 stats.frames += 1
                 stats.detections = len(detections)
                 stats.lock = choice.kind if trigger_active else "IDLE"

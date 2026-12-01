@@ -200,8 +200,19 @@ def key_pressed(name: str) -> bool:
     return _user32.GetAsyncKeyState(code) < 0
 
 
+TRIGGER_MODES = ("hold", "toggle", "latch")
+LATCHING_MODES = ("toggle", "latch")
+
+
 class Trigger:
-    """Hold or toggle behaviour for the aim key."""
+    """Hold, toggle, or latch behaviour for the aim key.
+
+    ``toggle`` and ``latch`` both work on the key's rising edge, so a single tap
+    engages the assist and it stays engaged after the key is released - which is
+    what you want when the trigger doubles as the game's aim-down-sights key.
+    The difference is in the engine, not here: ``latch`` also pins the lock to
+    the body it acquired, while ``toggle`` keeps re-picking the nearest target.
+    """
 
     def __init__(self, key: str = "right_mouse", mode: str = "hold") -> None:
         self.key = key
@@ -219,9 +230,13 @@ class Trigger:
         self._latched = False
         self._was_down = False
 
+    @property
+    def latched(self) -> bool:
+        return self._latched
+
     def active(self) -> bool:
         down = key_pressed(self.key)
-        if self.mode == "toggle":
+        if self.mode in LATCHING_MODES:
             if down and not self._was_down:
                 self._latched = not self._latched
             self._was_down = down

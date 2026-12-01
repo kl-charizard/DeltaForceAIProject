@@ -88,6 +88,48 @@ def backend_usable(backend: str) -> tuple[bool, str]:
     return True, ""
 
 
+_PROFILE_PATCHED = False
+
+
+def _patch_profile_sync() -> bool:
+    """Stop ultralytics timing its own stages with a full CUDA sync.
+
+    ``predict`` wraps preprocess, inference and postprocess in
+    ``ultralytics.utils.ops.Profile``, and ``Profile.time()`` calls
+    ``torch.cuda.synchronize()`` on both enter and exit. The predictor builds
+    those three profilers fresh inside every ``stream_inference`` call, so this
+    costs six device synchronisations per frame. Measured here that is ~1.4 ms
+    of a ~5 ms call, and it is pure stall: it forces the CPU to wait for the
+    GPU three extra times per frame, which is exactly what keeps the GPU idle.
+
+    The timings are only used for ultralytics' own "speed: x ms" log line, so
+    dropping the synchronisation costs nothing we read. Guarded because the
+    attribute is private to ultralytics and could move between versions.
+    """
+    global _PROFILE_PATCHED
+    if _PROFILE_PATCHED:
+        return True
+    try:
+        from ultralytics.utils import ops as ul_ops
+    except Exception:
+        return False
+    profile_cls = getattr(ul_ops, "Profile", None)
+    if profile_cls is None or not hasattr(profile_cls, "time"):
+        return False
+    try:
+        original_init = profile_cls.__init__
+
+        def __init__(self, t: float = 0.0, device=None):  # noqa: N807 - matching ultralytics' signature
+            original_init(self, t, device)
+            self.accelerator = None
+
+        profile_cls.__init__ = __init__
+    except Exception:
+        return False
+    _PROFILE_PATCHED = True
+    return True
+
+
 def pick_model(explicit: str | None, backend: str) -> Path | None:
     """Best available weight file: explicit path, else newest artifact."""
     if explicit:
@@ -126,6 +168,7 @@ class Detector:
         self.backend = ""
         self.fallbacks: list[str] = []
         self._model: Any = None
+        self._kwargs: dict[str, Any] | None = None
         self._quantize = _supports_quantize()
         self.path = self._resolve(backend, model_path)
         self._load()
@@ -181,21 +224,29 @@ class Detector:
     def _warmup(self) -> None:
         blank = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
         self.detect(blank)
+        self._drop_profiler_syncs()
+
+    def _drop_profiler_syncs(self) -> None:
+        _patch_profile_sync()
 
     # -------------------------------------------------------------- inference
     def _predict_kwargs(self) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            "imgsz": self.imgsz,
-            "conf": self.conf,
-            "verbose": False,
-        }
-        if self.device is not None:
-            kwargs["device"] = self.device
-        if self._quantize:
-            kwargs["quantize"] = 16 if self.half else 32
-        else:
-            kwargs["half"] = self.half
-        return kwargs
+        # Rebuilt once: predict() copies whatever it is given, and at these
+        # frame rates the dict construction showed up in the profile.
+        if self._kwargs is None:
+            kwargs: dict[str, Any] = {
+                "imgsz": self.imgsz,
+                "conf": self.conf,
+                "verbose": False,
+            }
+            if self.device is not None:
+                kwargs["device"] = self.device
+            if self._quantize:
+                kwargs["quantize"] = 16 if self.half else 32
+            else:
+                kwargs["half"] = self.half
+            self._kwargs = kwargs
+        return self._kwargs
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
         if self._model is None:
@@ -207,10 +258,11 @@ class Detector:
             boxes = result.boxes
             if boxes is None:
                 continue
-            xyxy = boxes.xyxy.cpu().numpy()
-            confs = boxes.conf.cpu().numpy()
-            classes = boxes.cls.cpu().numpy().astype(int)
-            for (x1, y1, x2, y2), conf, cls in zip(xyxy, confs, classes):
+            # One device-to-host copy. Reading xyxy/conf/cls separately issued
+            # three, and each one stalls on the GPU.
+            data = boxes.data.cpu().numpy()
+            for x1, y1, x2, y2, conf, cls in data:
+                cls = int(cls)
                 detections.append(
                     Detection(
                         x1=int(x1),

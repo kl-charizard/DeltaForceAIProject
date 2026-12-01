@@ -40,6 +40,42 @@ Python 3.11, ultralytics 8.4.224).
 
 ---
 
+## Frame rate
+
+The loop used to sit at 40–80 FPS with the GPU mostly idle. It was never the model: **screen
+capture was the bottleneck.** Measured on the machine this was built on (RTX 5060 Ti, 1920×1080,
+640×640 grab, YOLOv8n TensorRT fp16):
+
+| Stage | Before | After | What changed |
+|-------|--------|-------|--------------|
+| Screen grab | 14.8 ms | 0.8 ms | `mss`/GDI → `dxcam`/DXGI desktop duplication |
+| Inference call | 5.0 ms | 2.8 ms | dropped 6 CUDA syncs per frame; one device→host copy |
+| **Loop** | **~50 FPS ceiling** | **182–191 FPS** | capture no longer serialises with inference |
+
+Three separate causes, all of them stall rather than work:
+
+1. **GDI capture.** `mss` costs ~14.8 ms for a 640×640 region, and the loop was strictly serial,
+   so `capture + infer` put a hard ceiling of ~50 FPS on everything. DXGI duplication delivers
+   the same region in ~0.8 ms and keeps its own capture thread, so the grab overlaps with
+   inference instead of preceding it.
+2. **Ultralytics synchronises the GPU six times per frame.** `predict()` wraps preprocess,
+   inference and postprocess in `Profile()`, and `Profile.time()` calls
+   `torch.cuda.synchronize()` on both enter *and* exit. That is ~1.4 ms of pure stall per frame,
+   and it defeats exactly the pipelining that keeps the GPU busy. `dfa/detector.py` disables the
+   synchronisation, since the timings are only used for ultralytics' own "speed" log line.
+3. **Three device→host copies per frame.** Reading `boxes.xyxy`, `boxes.conf` and `boxes.cls`
+   separately issued three syncs; they now come from a single `boxes.data.cpu()`.
+
+For scale: of the original 5.4 ms inference call, only about 1.4 ms was actual GPU work. That
+is why the GPU looked idle — the CPU was busy synchronising with it.
+
+If the loop is still slower than you expect, check the **Capture** chip on the Run tab. A
+`mss` reading means DXGI duplication failed to open (exclusive fullscreen, a remote session, or
+an older driver) and you are on the slow path; the Settings tab lets you force either backend.
+
+`python tools/bench_loop.py` reproduces these numbers, and
+`python tools/profile_pipeline.py` breaks the stages down individually.
+
 ## Install
 
 ```powershell
@@ -49,6 +85,10 @@ pip install -r requirements.txt
 Trained weights are **not** in this repository (they are ~150 MB and an `.engine` only works on
 the GPU that built it). Train your own with the **Train** tab, or drop a `.pt` into
 `runs/detect/<run>/weights/`. `yolov8n.pt` — the pretrained COCO starting point — is included.
+
+`requirements.txt` pulls in both capture backends: `dxcam` (DXGI desktop duplication, the fast
+path) and `mss` (GDI, the fallback). The app negotiates between them at startup; see
+[Frame rate](#frame-rate) for why that matters.
 
 TensorRT is optional but recommended. Pick the wheel that matches your driver:
 
@@ -67,6 +107,12 @@ Six tabs:
 - **Run** — live aim assist. Model/backend picker, trigger key + mode, panic key, PID and FOV
   tuning, dry-run toggle, and a preview showing exactly what the model sees (boxes, FOV ring,
   crosshair, lock line). Start with *Dry run* checked to verify detection without moving the mouse.
+  Three trigger modes: **Hold** aims only while the key is down, **Toggle** latches on one press,
+  and **Latch** latches *and* pins the lock to the body it acquired — one right-click opens the
+  scope and the assist then rides that enemy's head every frame until you click again.
+  *Keep lock on the acquired body* is on by default: the crosshair stays on the enemy it already
+  has instead of re-picking the nearest box each frame, so it no longer flicks between two
+  overlapping targets.
 - **Label** — built-in box editor. Drag to draw, right-click to delete, `1`–`9` pick a class,
   `A`/`D` or arrows move between frames, `Ctrl+S` saves. *Auto-label* pre-fills boxes from the
   current model so you only correct mistakes.
@@ -155,14 +201,19 @@ a training job through the exe exactly like the Train tab does. Both must report
 - `Deadzone` stops micro-corrections once you are on target.
 - `Mouse scale` is your DPI/sensitivity match. Tune it before anything else.
 - Leave *Compensate pointer acceleration* on unless you have turned Windows pointer precision off.
+- `Stickiness` is how far a body may move between frames and still count as the same target;
+  `Lock memory` is how long the assist holds fire after the target disappears instead of
+  snapping to whoever is nearby. Both only matter while *Keep lock* is on.
+- With *Keep lock* on, the assist tracks the **body** it acquired and aims at that body's head.
+  Turn it off if you would rather it always take whatever is nearest the crosshair.
 
 ## Layout
 
 ```
 dfa/            core library
-  capture.py    monitor-aware screen grab
+  capture.py    monitor-aware grab, DXGI fast path + GDI fallback
   detector.py   backend negotiation + inference
-  aim.py        PID, residual mouse, target selection
+  aim.py        PID, residual mouse, target lock and selection
   input.py      SendInput, pointer-accel inversion, keys
   loop.py       threaded aim loop
   dataset.py    video extraction + split
@@ -172,6 +223,9 @@ dfa/            core library
   exporter.py   ONNX / TensorRT export
 gui/            PySide6 interface
 tools/          icon generation, tab screenshots, live test
+  bench_loop.py     end-to-end loop FPS, per capture backend
+  profile_pipeline.py  stage-by-stage timing breakdown
+  selftest_aim.py   lock/latch logic checks, no game required
 ```
 
 ## Notes and limits

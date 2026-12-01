@@ -113,19 +113,55 @@ class ResidualMouse:
         return step_x, step_y
 
 
+@dataclass
+class _Candidate:
+    detection: Detection
+    is_head: bool
+    px: int
+    py: int
+    distance: float
+
+
+def _iou(a: Detection, b: Detection) -> float:
+    """Box overlap, used to recognise the same enemy from frame to frame."""
+    x1 = max(a.x1, b.x1)
+    y1 = max(a.y1, b.y1)
+    x2 = min(a.x2, b.x2)
+    y2 = min(a.y2, b.y2)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    intersection = (x2 - x1) * (y2 - y1)
+    area_a = max(1, a.width) * max(1, a.height)
+    area_b = max(1, b.width) * max(1, b.height)
+    return intersection / float(area_a + area_b - intersection)
+
+
 class TargetSelector:
-    """Picks the aim point, preferring to stay on the target it already locked."""
+    """Picks the aim point, and can hold the lock on the body it acquired.
+
+    Holding the lock matters at speed: re-picking the nearest box every frame
+    makes the crosshair flick between two enemies that are close together, or
+    between a head and its own body. With ``keep_lock`` on, the acquired enemy
+    is matched to the next frame's detections by box overlap, so the aim stays
+    on that one body - and still rides its head when a head box belongs to it.
+    """
 
     def __init__(self, settings: AimSettings) -> None:
         self.settings = settings
-        self._last_x: int | None = None
-        self._last_y: int | None = None
+        self._locked: Detection | None = None
+        self._locked_x: int | None = None
+        self._locked_y: int | None = None
         self._last_seen = 0.0
 
     def reset(self) -> None:
-        self._last_x = None
-        self._last_y = None
+        self._locked = None
+        self._locked_x = None
+        self._locked_y = None
         self._last_seen = 0.0
+
+    @property
+    def locked(self) -> Detection | None:
+        return self._locked
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -151,6 +187,48 @@ class TargetSelector:
             offset = self.settings.offset_px_body
         return detection.cx, int(detection.y1 + height * ratio) + offset
 
+    def _head_belonging_to(self, body: Detection, candidates: list[_Candidate]) -> _Candidate | None:
+        """The head box that sits on this body, if the model gave us one.
+
+        Bodies and heads are separate detections, so "prefer head" has to mean
+        "this body's head", otherwise the crosshair jumps to whichever head
+        happens to be nearest the screen centre.
+        """
+        margin_x = max(4.0, body.width * 0.15)
+        body_cy = (body.y1 + body.y2) // 2
+        best: _Candidate | None = None
+        best_score = float("inf")
+        for candidate in candidates:
+            if not candidate.is_head:
+                continue
+            head = candidate.detection
+            head_cy = (head.y1 + head.y2) // 2
+            if not (body.x1 - margin_x <= head.cx <= body.x2 + margin_x):
+                continue
+            # A head sits above the middle of its body. Anything lower belongs
+            # to a different enemy standing behind this one.
+            if head_cy > body_cy:
+                continue
+            # Closest to the body's top edge wins, with a small horizontal
+            # penalty so a head centred over the torso beats one off to the side.
+            score = (head_cy - body.y1) + 0.5 * abs(head.cx - body.cx)
+            if score < best_score:
+                best, best_score = candidate, score
+        return best
+
+    def _aim_candidate(self, body: _Candidate, candidates: list[_Candidate]) -> _Candidate:
+        """Aim at the body's head when allowed, else at the body itself."""
+        if body.is_head or not self.settings.aim_head:
+            return body
+        head = self._head_belonging_to(body.detection, candidates)
+        return head if head is not None else body
+
+    def _remember(self, candidate: _Candidate, now: float, kind: str = "LOCKED") -> TargetChoice:
+        self._locked = candidate.detection
+        self._locked_x, self._locked_y = candidate.px, candidate.py
+        self._last_seen = now
+        return TargetChoice(kind, candidate.px, candidate.py, candidate.detection, candidate.distance)
+
     # -------------------------------------------------------------------- select
     def select(
         self,
@@ -159,59 +237,91 @@ class TargetSelector:
         center_y: int,
         head_names: set[str] | None = None,
         head_index: int | None = None,
+        keep_lock: bool | None = None,
     ) -> TargetChoice:
         head_names = {n.lower() for n in (head_names or set())}
         if head_names and "head" in head_names:
             head_names = {"head"}
-        heads: list[tuple[float, int, int, Detection]] = []
-        bodies: list[tuple[float, int, int, Detection]] = []
+        hold_lock = self.settings.keep_lock if keep_lock is None else bool(keep_lock)
 
+        candidates: list[_Candidate] = []
         for detection in detections:
             is_head = self._is_head(detection, head_names, head_index)
             px, py = self.aim_point(detection, is_head)
             distance = ((px - center_x) ** 2 + (py - center_y) ** 2) ** 0.5
             if distance > self.settings.aim_fov:
                 continue
-            (heads if is_head else bodies).append((distance, px, py, detection))
-
-        heads.sort(key=lambda item: item[0])
-        bodies.sort(key=lambda item: item[0])
+            candidates.append(_Candidate(detection, is_head, px, py, distance))
 
         now = time.perf_counter()
-        sticky_window = self.settings.lock_tolerance_ms / 1000.0
-        has_memory = self._last_x is not None and (now - self._last_seen) <= sticky_window
+        if not candidates:
+            return self._hold_or_drop(now, hold_lock)
 
-        if has_memory:
-            pool = heads + bodies
-            radius = self.settings.lock_stickiness
-            near = [
-                item
-                for item in pool
-                if ((item[1] - self._last_x) ** 2 + (item[2] - self._last_y) ** 2) ** 0.5 < radius
-            ]
-            if near:
-                near.sort(key=lambda item: ((item[1] - self._last_x) ** 2 + (item[2] - self._last_y) ** 2) ** 0.5)
-                _, px, py, detection = near[0]
-                self._last_x, self._last_y = px, py
-                self._last_seen = now
-                return TargetChoice("LOCKED", px, py, detection, near[0][0])
-            # Memory is alive but the target vanished: hold fire for a moment
-            # rather than snapping to a different enemy.
-            return TargetChoice("WAITING")
+        if hold_lock and self._locked is not None:
+            within_grace = (now - self._last_seen) * 1000.0 <= self.settings.lock_tolerance_ms
+            if within_grace:
+                match = self._match_locked(candidates)
+                if match is not None:
+                    return self._remember(self._aim_candidate(match, candidates), now)
+                # Lock is still warm but the body is gone: hold fire for the
+                # grace window instead of snapping to a different enemy.
+                return TargetChoice("WAITING")
 
-        chosen: tuple[float, int, int, Detection] | None = None
-        kind = "NONE"
-        if heads and self.settings.aim_head:
-            chosen, kind = heads[0], "HEAD"
-        elif bodies:
-            chosen, kind = bodies[0], "BODY"
-        elif heads:
-            chosen, kind = heads[0], "HEAD"
+        return self._acquire(candidates, now)
 
-        if chosen is None:
-            return TargetChoice("NONE")
+    def _hold_or_drop(self, now: float, hold_lock: bool) -> TargetChoice:
+        if hold_lock and self._locked is not None:
+            if (now - self._last_seen) * 1000.0 <= self.settings.lock_tolerance_ms:
+                return TargetChoice("WAITING")
+            self.reset()
+        return TargetChoice("NONE")
 
-        distance, px, py, detection = chosen
-        self._last_x, self._last_y = px, py
-        self._last_seen = now
-        return TargetChoice(kind, px, py, detection, distance)
+    def _match_locked(self, candidates: list[_Candidate]) -> _Candidate | None:
+        """Find this frame's box for the enemy we already locked."""
+        locked = self._locked
+        if locked is None:
+            return None
+        radius = float(self.settings.lock_stickiness)
+        best: _Candidate | None = None
+        best_score = 0.0
+        for candidate in candidates:
+            overlap = _iou(candidate.detection, locked)
+            if overlap >= 0.1:
+                score = 1.0 + overlap
+            elif self._locked_x is not None:
+                distance = (
+                    (candidate.px - self._locked_x) ** 2 + (candidate.py - self._locked_y) ** 2
+                ) ** 0.5
+                if distance >= radius:
+                    continue
+                score = 1.0 - distance / max(radius, 1.0)
+            else:
+                continue
+            # A body and its head overlap heavily; break the tie by keeping the
+            # same class we were tracking.
+            if candidate.detection.cls == locked.cls:
+                score += 0.25
+            if score > best_score:
+                best, best_score = candidate, score
+        return best
+
+    def _acquire(self, candidates: list[_Candidate], now: float) -> TargetChoice:
+        """Lock a body, then aim at that body's head.
+
+        Acquiring on the nearest *head* instead looks tempting but is wrong: an
+        enemy further away can have the head closest to the crosshair, so the
+        crosshair would lock onto a head with no body of its own and the next
+        frame's association would have nothing stable to hold. The body is the
+        thing that persists frame to frame, so it is the unit we lock.
+        """
+        bodies = [c for c in candidates if not c.is_head]
+        heads = [c for c in candidates if c.is_head]
+        bodies.sort(key=lambda c: c.distance)
+        heads.sort(key=lambda c: c.distance)
+
+        if bodies:
+            aimed = self._aim_candidate(bodies[0], candidates)
+            return self._remember(aimed, now, "HEAD" if aimed.is_head else "BODY")
+        if heads:  # a head-only model, or a body still leaving the frame
+            return self._remember(heads[0], now, "HEAD")
+        return TargetChoice("NONE")
