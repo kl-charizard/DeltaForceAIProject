@@ -59,6 +59,16 @@ class AimSettings:
     deadzone: int = 2
     lock_stickiness: int = 40
     lock_tolerance_ms: int = 180
+    # Kalman smoothing of the aim point. The detector jitters a few pixels per
+    # frame; steering at the raw box makes the crosshair shake.
+    smoothing: bool = True
+    # 0 = follow every box (twitchy), 1 = trust the motion model (very smooth).
+    smooth_strength: float = 0.6
+    # Velocity feed-forward. Optional anticipation: the filter already tracks a
+    # strafing target with no lag, so this only adds deliberate lead.
+    predict_ms: float = 0.0
+    # How long to keep predicting through a detection dropout before letting go.
+    coast_ms: float = 120.0
     head_offset_ratio: float = 0.6
     body_offset_ratio: float = 0.2
     body_offset_ratio_no_head: float = 0.5

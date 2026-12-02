@@ -14,6 +14,7 @@ from .capture import ScreenCapture
 from .detector import Detection, Detector
 from .input import Mouse, Trigger, key_pressed
 from .settings import AppSettings
+from .tracking import AimTracker
 
 
 @dataclass
@@ -25,6 +26,7 @@ class LoopStats:
     detections: int = 0
     lock: str = "NONE"
     trigger: bool = False
+    coasting: bool = False
     backend: str = ""
     error: str = ""
 
@@ -147,6 +149,7 @@ class AimEngine:
             mouse = Mouse(compensate_acceleration=cfg.aim.invert_pointer_accel)
             trigger = Trigger(cfg.aim.trigger_key, cfg.aim.trigger_mode)
             selector = TargetSelector(cfg.aim)
+            tracker = AimTracker(cfg.aim) if cfg.aim.smoothing else None
             pid = PIDController(cfg.aim.pid_kp, cfg.aim.pid_ki, cfg.aim.pid_kd, cfg.aim.max_step)
             residual = ResidualMouse()
             head_names = {"head"}
@@ -191,21 +194,47 @@ class AimEngine:
                     center_y=center,
                     head_names=head_names,
                     head_index=head_index,
-                    # The latch mode exists to hold one body: never let it
-                    # re-pick the nearest target mid-engagement.
-                    keep_lock=True if trigger.mode == "latch" else None,
                 )
 
                 trigger_active = trigger.active() and cfg.aim.enabled
+
+                # Steer at the tracked trajectory rather than the raw box: the
+                # detector jitters a couple of pixels per frame and drops out
+                # for single frames, and aiming at the newest box passes both
+                # straight through to the cursor.
+                aim_x: float | None = choice.x
+                aim_y: float | None = choice.y
+                coasting = False
+                if tracker is not None:
+                    frame_now = time.perf_counter()
+                    if choice.x is not None and choice.y is not None:
+                        detection = choice.detection
+                        aim_key = (detection.name, detection.cls) if detection else None
+                        sample = tracker.update(choice.x, choice.y, frame_now, aim_key)
+                        aim_x, aim_y = tracker.aim_point(sample)
+                    elif choice.kind == "WAITING":
+                        # The lock is warm but this frame found nothing. Keep
+                        # following the prediction briefly instead of stopping
+                        # dead, so a one-frame flicker does not stutter the aim.
+                        sample = tracker.coast(frame_now)
+                        if sample is None:
+                            aim_x = aim_y = None
+                        else:
+                            aim_x, aim_y = tracker.aim_point(sample)
+                            coasting = True
+                    else:
+                        tracker.reset()
+                        aim_x = aim_y = None
+
                 moved = False
-                if trigger_active and choice.x is not None and choice.y is not None:
-                    error_x = choice.x - center
-                    error_y = choice.y - center
+                if trigger_active and aim_x is not None and aim_y is not None:
+                    error_x = aim_x - center
+                    error_y = aim_y - center
                     if abs(error_x) <= cfg.aim.deadzone and abs(error_y) <= cfg.aim.deadzone:
                         pid.reset()
                         residual.reset()
                     else:
-                        delta_x, delta_y = pid.compute(choice.x, choice.y, center, center)
+                        delta_x, delta_y = pid.compute(aim_x, aim_y, center, center)
                         delta_x *= cfg.aim.mouse_scale
                         delta_y *= cfg.aim.mouse_scale
                         step_x, step_y = residual.take(delta_x, delta_y)
@@ -216,6 +245,8 @@ class AimEngine:
                     pid.reset()
                     residual.reset()
                     selector.reset()
+                    if tracker is not None:
+                        tracker.reset()
 
                 fps_frames += 1
                 now = time.perf_counter()
@@ -228,8 +259,14 @@ class AimEngine:
                 stats.capture_ms = capture_ms
                 stats.frames += 1
                 stats.detections = len(detections)
-                stats.lock = choice.kind if trigger_active else "IDLE"
+                if not trigger_active:
+                    stats.lock = "IDLE"
+                elif coasting:
+                    stats.lock = "COAST"
+                else:
+                    stats.lock = choice.kind
                 stats.trigger = trigger_active
+                stats.coasting = coasting
 
                 if self.on_preview is not None and (now - last_preview) >= preview_interval:
                     last_preview = now

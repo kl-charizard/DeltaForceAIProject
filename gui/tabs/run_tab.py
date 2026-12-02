@@ -34,6 +34,7 @@ LOCK_COLORS = {
     "HEAD": (0, 215, 255),
     "LOCKED": (0, 215, 255),
     "BODY": (60, 220, 120),
+    "COAST": (200, 160, 60),
     "WAITING": (0, 80, 255),
     "NONE": (150, 150, 150),
     "IDLE": (110, 110, 110),
@@ -235,11 +236,10 @@ class RunTab(QWidget):
         return group
 
     def _on_mode_changed(self) -> None:
+        # Keep lock stays an independent setting even in latch mode: silently
+        # forcing it on would leave the checkbox disagreeing with what the
+        # engine actually does.
         self.settings.aim.trigger_mode = self.mode_combo.currentData()
-        # Latch always holds its target; show the toggle as ticked so the two
-        # controls never disagree about what is happening.
-        if self.settings.aim.trigger_mode == "latch":
-            self.keep_check.setChecked(True)
 
     def _build_tuning_group(self) -> QWidget:
         group = QGroupBox("Tuning")
@@ -258,6 +258,9 @@ class RunTab(QWidget):
             ("Mouse scale", "mouse_scale", 0.1, 4.0, 0.05, 2),
             ("Head offset ratio", "head_offset_ratio", 0.0, 1.0, 0.05, 2),
             ("Body offset ratio", "body_offset_ratio", 0.0, 1.0, 0.05, 2),
+            ("Smooth strength", "smooth_strength", 0.0, 1.0, 0.05, 2),
+            ("Lead (ms)", "predict_ms", 0, 100, 5, 0),
+            ("Coast (ms)", "coast_ms", 0, 500, 10, 0),
         ]
         for label, field, low, high, step, decimals in specs:
             value = getattr(self.settings.aim, field)
@@ -276,6 +279,23 @@ class RunTab(QWidget):
                 widget.valueChanged.connect(lambda v, f=field: setattr(self.settings.aim, f, round(float(v), 4)))
             form.addRow(label, widget)
         layout.addLayout(form)
+
+        self.smooth_check = QCheckBox("Smooth aim (Kalman tracking)")
+        self.smooth_check.setChecked(self.settings.aim.smoothing)
+        self.smooth_check.setToolTip(
+            "Track the target's position and velocity instead of following each box. "
+            "Averaged detector noise stops shaking the crosshair, and the velocity "
+            "estimate keeps a strafing target from being left behind."
+        )
+        self.smooth_check.toggled.connect(lambda v: setattr(self.settings.aim, "smoothing", bool(v)))
+        layout.addWidget(self.smooth_check)
+        layout.addWidget(
+            hint(
+                "Smooth strength trades jitter for how fast a direction change is followed: "
+                "0.6 removes about two thirds of the box jitter and trails a hard turn by ~10 px. "
+                "Lead adds deliberate anticipation; coast bridges brief detection dropouts."
+            )
+        )
 
         self.accel_check = QCheckBox("Compensate Windows pointer acceleration")
         self.accel_check.setChecked(self.settings.aim.invert_pointer_accel)
@@ -325,6 +345,7 @@ class RunTab(QWidget):
         self.head_check.setChecked(self.settings.aim.aim_head)
         self.accel_check.setChecked(self.settings.aim.invert_pointer_accel)
         self.keep_check.setChecked(self.settings.aim.keep_lock)
+        self.smooth_check.setChecked(self.settings.aim.smoothing)
         mode_index = self.mode_combo.findData(self.settings.aim.trigger_mode)
         if mode_index >= 0:
             self.mode_combo.setCurrentIndex(mode_index)

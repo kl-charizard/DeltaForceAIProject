@@ -76,6 +76,50 @@ an older driver) and you are on the slow path; the Settings tab lets you force e
 `python tools/bench_loop.py` reproduces these numbers, and
 `python tools/profile_pipeline.py` breaks the stages down individually.
 
+## Smooth aiming
+
+A detector is never exact. Box corners wander a couple of pixels between frames
+even on a motionless target, and boxes drop out for a frame or two. Steering at
+the newest box passes all of that to the cursor, and the PID's derivative term
+then *differentiates the noise*, which makes it much worse than it looks:
+simulating the real selector + PID loop with 2 px of box noise produces **17 px
+of crosshair shake**.
+
+`dfa/tracking.py` therefore treats each box as a *measurement* rather than the
+truth, and tracks the target's position and velocity with a steady-state Kalman
+(alpha-beta) filter:
+
+```
+predicted = position + velocity * dt
+residual  = measurement - predicted
+position  = predicted + alpha * residual
+velocity += (beta / dt) * residual        with beta = alpha^2 / (2 - alpha)
+```
+
+A constant-velocity model matters for two reasons. It averages the noise away,
+and it *predicts* - so a strafing enemy is tracked with no steady-state lag,
+which a plain exponential average cannot do (it always trails by about its own
+time constant). A dropped detection becomes a predict step with no update, so a
+one-frame flicker no longer stops the aim.
+
+Measured with `python tools/selftest_tracking.py` at 180 Hz, 2 px of box noise:
+
+| Smooth strength | Box jitter removed | Lag on a 300 px/s strafe | Trail after a hard reversal |
+|---|---|---|---|
+| 0.0 (twitchy) | 29% | ~0 px | 3.7 px |
+| 0.6 (default) | 64% | ~0 px | 9.9 px |
+| 1.0 (very smooth) | 81% | ~0 px | 33.7 px |
+
+Closed loop, through the real selector and PID: **17.0 px of shake → 0.85 px**,
+and the settled offset from the target drops from 13.8 px to 0.57 px.
+
+The remaining cost is honest and unavoidable: a constant-velocity model cannot
+anticipate acceleration, so a hard direction change is followed late. That is
+what *Smooth strength* trades. *Lead (ms)* adds deliberate anticipation on top
+(useful against a target that keeps strafing one way, at the risk of
+overshooting when it turns); *Coast (ms)* is how long a prediction is kept alive
+after the detections stop, so brief flickers do not stutter the aim.
+
 ## Install
 
 ```powershell
@@ -108,11 +152,13 @@ Six tabs:
   tuning, dry-run toggle, and a preview showing exactly what the model sees (boxes, FOV ring,
   crosshair, lock line). Start with *Dry run* checked to verify detection without moving the mouse.
   Three trigger modes: **Hold** aims only while the key is down, **Toggle** latches on one press,
-  and **Latch** latches *and* pins the lock to the body it acquired — one right-click opens the
-  scope and the assist then rides that enemy's head every frame until you click again.
+  and **Latch** is the one-click mode — one right-click engages the assist and it keeps aiming
+  until you click again. Combined with *Keep lock* (on by default) that is the "click once, then
+  ride the body" behaviour: the assist holds the enemy it acquired and tracks its head every frame.
   *Keep lock on the acquired body* is on by default: the crosshair stays on the enemy it already
   has instead of re-picking the nearest box each frame, so it no longer flicks between two
-  overlapping targets.
+  overlapping targets. *Smooth aim* is also on by default — see [Smooth aiming](#smooth-aiming)
+  for why the crosshair stops shaking.
 - **Label** — built-in box editor. Drag to draw, right-click to delete, `1`–`9` pick a class,
   `A`/`D` or arrows move between frames, `Ctrl+S` saves. *Auto-label* pre-fills boxes from the
   current model so you only correct mistakes.
@@ -206,6 +252,10 @@ a training job through the exe exactly like the Train tab does. Both must report
   snapping to whoever is nearby. Both only matter while *Keep lock* is on.
 - With *Keep lock* on, the assist tracks the **body** it acquired and aims at that body's head.
   Turn it off if you would rather it always take whatever is nearest the crosshair.
+- *Smooth strength* is the main jitter knob: raise it until the crosshair stops shaking, then
+  back off if the aim feels slow to catch a target that changes direction. 0.6 is the default.
+- *Lead* is for targets that keep strafing one way; leave it at 0 unless you are overshooting
+  and want anticipation, because it will overshoot when they turn.
 
 ## Layout
 
@@ -214,6 +264,7 @@ dfa/            core library
   capture.py    monitor-aware grab, DXGI fast path + GDI fallback
   detector.py   backend negotiation + inference
   aim.py        PID, residual mouse, target lock and selection
+  tracking.py   Kalman aim tracker: smoothing, velocity, dropout coasting
   input.py      SendInput, pointer-accel inversion, keys
   loop.py       threaded aim loop
   dataset.py    video extraction + split
@@ -226,6 +277,7 @@ tools/          icon generation, tab screenshots, live test
   bench_loop.py     end-to-end loop FPS, per capture backend
   profile_pipeline.py  stage-by-stage timing breakdown
   selftest_aim.py   lock/latch logic checks, no game required
+  selftest_tracking.py  jitter/lag measurements for the aim tracker
 ```
 
 ## Notes and limits
