@@ -17,6 +17,30 @@ from .settings import AppSettings
 from .tracking import AimTracker
 
 
+def _resolve_head_class(
+    model_names: dict[int, str], configured: list[str] | None = None
+) -> tuple[set[str], int | None]:
+    """Work out which class is the head from the model's own names.
+
+    This used to be the hardcoded string "head". That silently disabled
+    head preference for any model whose class was named anything else - a
+    Chinese label, "Head", "head_hitbox" - and since the aim then never found
+    a head it quietly aimed at the body instead, with nothing to show why.
+    """
+    names = {str(name).lower() for name in (model_names or {}).values()}
+    heads = {name for name in names if "head" in name}
+    if not heads:
+        heads = {str(name).lower() for name in (configured or []) if "head" in str(name).lower()}
+    if heads:
+        return heads, None
+    # Last resort: a two-class body/head model with unhelpful names. Index 1 is
+    # the convention this project trains with, and it only matters if no name
+    # matched at all.
+    if len(names) == 2:
+        return set(), 1
+    return set(), None
+
+
 @dataclass
 class LoopStats:
     fps: float = 0.0
@@ -152,8 +176,7 @@ class AimEngine:
             tracker = AimTracker(cfg.aim) if cfg.aim.smoothing else None
             pid = PIDController(cfg.aim.pid_kp, cfg.aim.pid_ki, cfg.aim.pid_kd, cfg.aim.max_step)
             residual = ResidualMouse()
-            head_names = {"head"}
-            head_index = 1 if len(self._detector.class_names()) <= 2 else None
+            head_names, head_index = _resolve_head_class(self._detector.class_names(), cfg.classes)
         except Exception as exc:  # noqa: BLE001 - surface setup failures to the UI
             stats.error = f"{type(exc).__name__}: {exc}"
             self._publish(stats)

@@ -95,12 +95,18 @@ def test_head_preferred_within_locked_body() -> None:
     # A different enemy's head sits nearer the crosshair than this body's head.
     rival_head = box(330, 300, 30, 30, "head")
 
+    head_aim_y = selector.aim_point(head, True)[1]
+    body_aim_y = selector.aim_point(body, False)[1]
     first = selector.select([body, head, rival_head], center, center, {"head"}, 1)
-    first_cy = (first.detection.y1 + first.detection.y2) // 2 if first.detection else -1
     check(
         "aims at the acquired body's head",
-        first.detection is not None and first.detection.name == "head" and first_cy < 290,
-        f"got {first.detection}",
+        first.y is not None and abs(first.y - head_aim_y) <= 2 and head_aim_y < body_aim_y,
+        f"aim_y={first.y} head={head_aim_y} body={body_aim_y}",
+    )
+    check(
+        "the lock is held on the body, not the head",
+        first.detection is not None and first.detection.name == "body",
+        f"locked {first.detection.name if first.detection else None}",
     )
 
     # Next frame: same body, head still attached. The rival head must not steal it.
@@ -112,6 +118,85 @@ def test_head_preferred_within_locked_body() -> None:
         "keeps the lock on that body's head",
         second.detection is not None and second.detection.cx == 346,
         f"got {second.detection}",
+    )
+
+
+def test_head_flicker_does_not_move_aim_point() -> None:
+    """The head box is detected intermittently; the aim point must not bounce.
+
+    This was a real bug: the aim point followed whichever box happened to be
+    detected, so a flickering head made it jump between the head and the chest
+    - measured at 163 times in 400 frames.
+    """
+    print("\nhead flicker: a missing head box must not move the aim point")
+    cfg = settings(keep_lock=True, aim_head=True)
+    selector = TargetSelector(cfg)
+    center = 320
+    body = box(340, 320, 60, 140, "body")
+    head = box(340, 260, 30, 30, "head")
+
+    selector.select([body, head], center, center, {"head"}, 1)  # learn the offset
+
+    ys: list[int] = []
+    kinds: list[str] = []
+    for index in range(60):
+        detections = [box(340, 320, 60, 140, "body")]
+        if index % 3 == 0:  # head visible only every third frame
+            detections.append(box(340, 260, 30, 30, "head"))
+        choice = selector.select(detections, center, center, {"head"}, 1)
+        if choice.y is not None:
+            ys.append(choice.y)
+        kinds.append(choice.kind)
+
+    spread = max(ys) - min(ys)
+    check(
+        "aim point holds the head through flicker",
+        spread <= 6,
+        f"y spread {spread}px over {len(ys)} frames",
+    )
+    check(
+        "lock never drops to WAITING",
+        kinds.count("WAITING") == 0,
+        f"{kinds.count('WAITING')} waiting frames",
+    )
+
+
+def test_small_head_high_on_a_tall_body() -> None:
+    """A head can be too small and too far up to match on overlap alone.
+
+    Tall body, small head near the top: the head's IoU with the body falls
+    below the matching floor and its centre is further from the body centre
+    than the stickiness radius, so neither association rule fires. The head is
+    still inside the body, though, and must not break the lock.
+    """
+    print("\nsmall head high on a tall body")
+    cfg = settings(keep_lock=True, aim_head=True, lock_stickiness=40)
+    selector = TargetSelector(cfg)
+    center = 320
+
+    tall_body = box(340, 340, 40, 160, "body")  # y 260..420
+    small_head = box(340, 255, 20, 20, "head")  # 85px above the body centre
+
+    first = selector.select([tall_body, small_head], center, center, {"head"}, 1)
+    check("acquires the tall body", first.detection is not None and first.detection.name == "body")
+
+    # Next frame the body is there and the head is inside it, so it must hold.
+    second = selector.select(
+        [box(340, 340, 40, 160, "body"), box(340, 255, 20, 20, "head")],
+        center,
+        center,
+        {"head"},
+        1,
+    )
+    check("lock survives a head that cannot match on IoU", second.kind == "LOCKED", f"got {second.kind}")
+
+    # And with the head missing for a frame it still holds, aiming at the head.
+    third = selector.select([box(340, 340, 40, 160, "body")], center, center, {"head"}, 1)
+    check("and still holds when the head box is absent", third.kind == "LOCKED", f"got {third.kind}")
+    check(
+        "aim point stays up near the head",
+        third.y is not None and third.y < 300,
+        f"aim_y={third.y}",
     )
 
 
@@ -179,6 +264,8 @@ def main() -> int:
     test_keep_lock_holds_the_same_body()
     test_without_keep_lock_it_repicks()
     test_head_preferred_within_locked_body()
+    test_head_flicker_does_not_move_aim_point()
+    test_small_head_high_on_a_tall_body()
     test_target_loss_holds_then_drops()
     test_out_of_fov_is_ignored()
     test_latch_trigger()

@@ -16,6 +16,10 @@ from dataclasses import dataclass
 from .detector import Detection
 from .settings import AimSettings
 
+# Where a head sits on a body, as a fraction of body height below its top edge,
+# used until an actual head box has been seen on the locked body.
+DEFAULT_HEAD_DY_RATIO = 0.15
+
 
 @dataclass
 class TargetChoice:
@@ -122,6 +126,17 @@ class _Candidate:
     distance: float
 
 
+def _centre_inside(outer: Detection, inner: Detection, margin: float = 0.15) -> bool:
+    """Is ``inner``'s centre inside ``outer``, allowing a little slack?"""
+    slack_x = max(4.0, outer.width * margin)
+    slack_y = max(4.0, outer.height * margin)
+    inner_cy = (inner.y1 + inner.y2) // 2
+    return (
+        outer.x1 - slack_x <= inner.cx <= outer.x2 + slack_x
+        and outer.y1 - slack_y <= inner_cy <= outer.y2 + slack_y
+    )
+
+
 def _iou(a: Detection, b: Detection) -> float:
     """Box overlap, used to recognise the same enemy from frame to frame."""
     x1 = max(a.x1, b.x1)
@@ -148,16 +163,27 @@ class TargetSelector:
 
     def __init__(self, settings: AimSettings) -> None:
         self.settings = settings
+        # The box we hold. Always the *body* when the model gives us one: a
+        # body is large and stable, so frame-to-frame overlap is reliable,
+        # whereas a head box is small enough that ordinary jitter can break the
+        # match. Holding the head instead made the lock drop and re-acquire.
         self._locked: Detection | None = None
-        self._locked_x: int | None = None
-        self._locked_y: int | None = None
+        self._locked_is_head = False
         self._last_seen = 0.0
+        # Where this body's head sits, in body-relative terms. Learned from
+        # real head boxes, so the head can be aimed at on frames where the
+        # detector misses it - without falling back to the chest and back.
+        self._head_dx = 0.0
+        self._head_dy_ratio = DEFAULT_HEAD_DY_RATIO
+        self._has_head_ref = False
 
     def reset(self) -> None:
         self._locked = None
-        self._locked_x = None
-        self._locked_y = None
+        self._locked_is_head = False
         self._last_seen = 0.0
+        self._has_head_ref = False
+        self._head_dx = 0.0
+        self._head_dy_ratio = DEFAULT_HEAD_DY_RATIO
 
     @property
     def locked(self) -> Detection | None:
@@ -216,18 +242,61 @@ class TargetSelector:
                 best, best_score = candidate, score
         return best
 
-    def _aim_candidate(self, body: _Candidate, candidates: list[_Candidate]) -> _Candidate:
-        """Aim at the body's head when allowed, else at the body itself."""
-        if body.is_head or not self.settings.aim_head:
-            return body
-        head = self._head_belonging_to(body.detection, candidates)
-        return head if head is not None else body
+    def _update_head_ref(self, body: Detection, candidates: list[_Candidate]) -> None:
+        """Learn where this body's head sits relative to the body box."""
+        found = self._head_belonging_to(body, candidates)
+        if found is None:
+            return
+        head_x, head_y = self.aim_point(found.detection, True)
+        dx = head_x - body.cx
+        dy_ratio = (head_y - body.y1) / max(1, body.height)
+        if self._has_head_ref:
+            # Smoothed, so one stray head box cannot yank the aim point.
+            self._head_dx = 0.6 * self._head_dx + 0.4 * dx
+            self._head_dy_ratio = 0.6 * self._head_dy_ratio + 0.4 * dy_ratio
+        else:
+            self._head_dx = dx
+            self._head_dy_ratio = dy_ratio
+            self._has_head_ref = True
 
-    def _remember(self, candidate: _Candidate, now: float, kind: str = "LOCKED") -> TargetChoice:
-        self._locked = candidate.detection
-        self._locked_x, self._locked_y = candidate.px, candidate.py
+    def _head_relative_point(self, body: Detection) -> tuple[int, int]:
+        """Aim at the body's head without needing the head box this frame."""
+        return (
+            int(body.cx + self._head_dx),
+            int(body.y1 + self._head_dy_ratio * body.height),
+        )
+
+    def _remember(
+        self,
+        candidate: _Candidate,
+        candidates: list[_Candidate],
+        now: float,
+        kind: str = "LOCKED",
+    ) -> TargetChoice:
+        detection = candidate.detection
+
+        if candidate.is_head and not self._locked_is_head and self._locked is not None:
+            # The body is held but only its head was detected this frame. Aim
+            # at the head, but keep the body as the lock, or the two boxes
+            # would swap identity every time the detector misses one of them.
+            self._last_seen = now
+            return TargetChoice(kind, candidate.px, candidate.py, detection, candidate.distance)
+
+        self._locked = detection
+        self._locked_is_head = candidate.is_head
         self._last_seen = now
-        return TargetChoice(kind, candidate.px, candidate.py, candidate.detection, candidate.distance)
+
+        if candidate.is_head:
+            # Head-only model, so there is no body to hang the head off.
+            return TargetChoice(kind, candidate.px, candidate.py, detection, candidate.distance)
+
+        if self.settings.aim_head:
+            self._update_head_ref(detection, candidates)
+            px, py = self._head_relative_point(detection)
+            return TargetChoice(kind, px, py, detection, candidate.distance)
+
+        px, py = self.aim_point(detection, False)
+        return TargetChoice(kind, px, py, detection, candidate.distance)
 
     # -------------------------------------------------------------------- select
     def select(
@@ -240,8 +309,6 @@ class TargetSelector:
         keep_lock: bool | None = None,
     ) -> TargetChoice:
         head_names = {n.lower() for n in (head_names or set())}
-        if head_names and "head" in head_names:
-            head_names = {"head"}
         hold_lock = self.settings.keep_lock if keep_lock is None else bool(keep_lock)
 
         candidates: list[_Candidate] = []
@@ -262,7 +329,7 @@ class TargetSelector:
             if within_grace:
                 match = self._match_locked(candidates)
                 if match is not None:
-                    return self._remember(self._aim_candidate(match, candidates), now)
+                    return self._remember(match, candidates, now)
                 # Lock is still warm but the body is gone: hold fire for the
                 # grace window instead of snapping to a different enemy.
                 return TargetChoice("WAITING")
@@ -282,24 +349,34 @@ class TargetSelector:
         if locked is None:
             return None
         radius = float(self.settings.lock_stickiness)
+        # Compare box centres, not aim points: a head's aim point and its
+        # body's are ~45 px apart, so mixing the two made the fallback
+        # association meaningless.
+        locked_cx = locked.cx
+        locked_cy = (locked.y1 + locked.y2) // 2
         best: _Candidate | None = None
         best_score = 0.0
         for candidate in candidates:
-            overlap = _iou(candidate.detection, locked)
-            if overlap >= 0.1:
-                score = 1.0 + overlap
-            elif self._locked_x is not None:
-                distance = (
-                    (candidate.px - self._locked_x) ** 2 + (candidate.py - self._locked_y) ** 2
-                ) ** 0.5
-                if distance >= radius:
-                    continue
-                score = 1.0 - distance / max(radius, 1.0)
+            detection = candidate.detection
+            if not self._locked_is_head and candidate.is_head and _centre_inside(locked, detection):
+                # A head inside the body we are holding is that body's head,
+                # whatever the overlap works out to. Without this, a small head
+                # far up a tall body could score below the IoU floor and the
+                # lock would blink out for a frame.
+                score = 2.0
             else:
-                continue
-            # A body and its head overlap heavily; break the tie by keeping the
-            # same class we were tracking.
-            if candidate.detection.cls == locked.cls:
+                overlap = _iou(detection, locked)
+                if overlap >= 0.1:
+                    score = 1.0 + overlap
+                else:
+                    distance = (
+                        (detection.cx - locked_cx) ** 2
+                        + ((detection.y1 + detection.y2) // 2 - locked_cy) ** 2
+                    ) ** 0.5
+                    if distance >= radius:
+                        continue
+                    score = 1.0 - distance / max(radius, 1.0)
+            if detection.cls == locked.cls:
                 score += 0.25
             if score > best_score:
                 best, best_score = candidate, score
@@ -320,8 +397,9 @@ class TargetSelector:
         heads.sort(key=lambda c: c.distance)
 
         if bodies:
-            aimed = self._aim_candidate(bodies[0], candidates)
-            return self._remember(aimed, now, "HEAD" if aimed.is_head else "BODY")
+            return self._remember(
+                bodies[0], candidates, now, "HEAD" if self.settings.aim_head else "BODY"
+            )
         if heads:  # a head-only model, or a body still leaving the frame
-            return self._remember(heads[0], now, "HEAD")
+            return self._remember(heads[0], candidates, now, "HEAD")
         return TargetChoice("NONE")

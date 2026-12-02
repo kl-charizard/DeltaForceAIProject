@@ -157,8 +157,10 @@ Six tabs:
   ride the body" behaviour: the assist holds the enemy it acquired and tracks its head every frame.
   *Keep lock on the acquired body* is on by default: the crosshair stays on the enemy it already
   has instead of re-picking the nearest box each frame, so it no longer flicks between two
-  overlapping targets. *Smooth aim* is also on by default — see [Smooth aiming](#smooth-aiming)
-  for why the crosshair stops shaking.
+  overlapping targets. The lock is held on the **body** and the head is aimed at relative to it:
+  where the head sits on that body is learned and reused on frames where the detector misses the
+  head box, so the aim point no longer jumps between head and chest. *Smooth aim* is also on by
+  default — see [Smooth aiming](#smooth-aiming) for why the crosshair stops shaking.
 - **Label** — built-in box editor. Drag to draw, right-click to delete, `1`–`9` pick a class,
   `A`/`D` or arrows move between frames, `Ctrl+S` saves. *Auto-label* pre-fills boxes from the
   current model so you only correct mistakes.
